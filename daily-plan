@@ -1,0 +1,725 @@
+#!/usr/bin/python3
+"""Daily Plan - tick off today's Google Calendar events and keep a record.
+
+Events come from GNOME's calendar helper (the same source as the clock menu).
+What you tick is saved per day in ~/.local/share/daily-plan/YYYY-MM-DD.json,
+together with a copy of that day's events, so past days stay readable even if
+the calendar changes later.
+"""
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.imjaa.DailyPlan"
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "daily-plan")
+CAL_NAME = "org.gnome.Shell.CalendarServer"
+CAL_PATH = "/org/gnome/Shell/CalendarServer"
+
+
+# ---------------------------------------------------------------- storage --
+def day_file(day):
+    return os.path.join(DATA_DIR, day.isoformat() + ".json")
+
+
+def load_day(day):
+    try:
+        with open(day_file(day)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    d.setdefault("events", [])
+    d.setdefault("extras", [])
+    return d
+
+
+SAVE_HOOKS = []
+
+
+def save_day(day, data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = day_file(day) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, day_file(day))
+    for hook in SAVE_HOOKS:
+        hook(day)
+
+
+def merge_into(day, data, events):
+    """Merge fresh calendar events into a day's saved data, keeping ticks.
+    Returns True if something changed (and was saved)."""
+    if not events and data["events"]:
+        return False  # calendar answered empty (slow sync?): keep what was saved
+    old = {e["key"]: e for e in data["events"]}
+    merged = []
+    for ev in events:
+        prev = old.pop(ev["key"], None)
+        ev["done"] = bool(prev and prev.get("done"))
+        if prev and prev.get("done_at"):
+            ev["done_at"] = prev["done_at"]
+        merged.append(ev)
+    # keep events that vanished from the calendar if they were ticked
+    merged += [e for e in old.values() if e.get("done")]
+    merged.sort(key=lambda x: (x["start"], x["title"]))
+    if merged == data["events"]:
+        return False
+    data["events"] = merged
+    if merged or os.path.exists(day_file(day)):
+        save_day(day, data)
+    return True
+
+
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    s.setdefault("countdown", True)
+    return s
+
+
+def save_settings(s):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(SETTINGS_FILE + ".tmp", "w") as f:
+        json.dump(s, f, indent=1)
+    os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)
+
+
+def fmt_left(secs):
+    secs = max(0, int(secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+def short(title, n=22):
+    return title if len(title) <= n else title[:n - 1].rstrip() + "…"
+
+
+def countdown_text(data, now):
+    """'Lunch 42:15' for the plan running now, 'Dinner in 12:30' for the next
+    one, '' when nothing is left. Ticked-off plans are skipped."""
+    evs = [e for e in data["events"] if not e.get("done") and e["end"] > e["start"]
+           and e["end"] - e["start"] < 86400 - 3600]  # skip all-day events
+    running = [e for e in evs if e["start"] <= now < e["end"]]
+    if running:
+        e = max(running, key=lambda e: e["start"])  # the one that started last
+        return "%s %s" % (short(e["title"]), fmt_left(e["end"] - now))
+    upcoming = [e for e in evs if e["start"] > now]
+    if upcoming:
+        e = min(upcoming, key=lambda e: e["start"])
+        return "%s in %s" % (short(e["title"]), fmt_left(e["start"] - now))
+    return ""
+
+
+def saved_days():
+    try:
+        names = os.listdir(DATA_DIR)
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        if n.endswith(".json"):
+            try:
+                out.append(dt.date.fromisoformat(n[:-5]))
+            except ValueError:
+                pass
+    return sorted(out, reverse=True)
+
+
+# --------------------------------------------------------------- calendar --
+def day_bounds(day):
+    start = int(time.mktime(day.timetuple()))
+    end = int(time.mktime((day + dt.timedelta(days=1)).timetuple()))
+    return start, end
+
+
+def month_grid_range(day):
+    """A range that covers the whole month grid the clock menu shows, so
+    asking for events never takes dots away from the clock menu."""
+    first = day.replace(day=1)
+    return (int(time.mktime((first - dt.timedelta(days=7)).timetuple())),
+            int(time.mktime((first + dt.timedelta(days=49)).timetuple())))
+
+
+def fetch_events(day, callback):
+    """Ask GNOME's calendar helper for events; callback(list or None)."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    except GLib.Error:
+        callback(None)
+        return
+    events = {}
+    lo, hi = month_grid_range(dt.date.today())
+    s, e = day_bounds(day)
+    lo, hi = min(lo, s), max(hi, e)
+
+    def on_signal(_c, _sender, _path, _iface, sig, params):
+        if sig == "EventsAddedOrUpdated":
+            for ev in params.unpack()[0]:
+                events[(ev[0], ev[2])] = ev
+
+    sub = bus.signal_subscribe(CAL_NAME, CAL_NAME, "EventsAddedOrUpdated", CAL_PATH,
+                               None, Gio.DBusSignalFlags.NONE, on_signal)
+
+    def finish():
+        bus.signal_unsubscribe(sub)
+        todays = []
+        for (_id, start), ev in events.items():
+            end = ev[3]
+            if start < e and (end > s or (end == start and start >= s)):
+                todays.append({"key": "%s|%d" % (ev[1], start), "title": ev[1] or "(no title)",
+                               "start": start, "end": end})
+        todays.sort(key=lambda x: (x["start"], x["title"]))
+        callback(todays)
+        return False
+
+    def on_called(conn, res):
+        try:
+            conn.call_finish(res)
+        except GLib.Error:
+            bus.signal_unsubscribe(sub)
+            callback(None)
+            return
+        GLib.timeout_add(1500, finish)
+
+    bus.call(CAL_NAME, CAL_PATH, CAL_NAME, "SetTimeRange",
+             GLib.Variant("(xxb)", (lo, hi, True)), None,
+             Gio.DBusCallFlags.NONE, 15000, None, on_called)
+
+
+def fmt_time(ts):
+    return time.strftime("%-I:%M %p", time.localtime(ts))
+
+
+def fmt_range(ev):
+    s, e = ev["start"], ev["end"]
+    lt = time.localtime(s)
+    if (lt.tm_hour, lt.tm_min) == (0, 0) and e - s >= 86400 - 3600 and (e - s) % 86400 in (0, 3600, 82800):
+        return "All day"
+    return "%s – %s" % (fmt_time(s), fmt_time(e))
+
+
+# ------------------------------------------------- theme follow + corners --
+GTK4_USER_CSS = os.path.join(GLib.get_user_config_dir(), "gtk-4.0", "gtk.css")
+# The window background comes from the Orchis theme with 5px corners, while
+# libadwaita rounds the header 12px: match them so no square corner peeks out.
+CORNER_CSS = """
+window.csd:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-left):not(.tiled-right):not(.tiled-bottom) {
+  border-radius: 12px;
+}
+"""
+
+
+class ThemeFollower:
+    """GTK4 reads ~/.config/gtk-4.0/gtk.css (which imports the dark or light
+    Orchis theme) only at startup. Reload it whenever the dark/light switch
+    flips so an open window changes colours too."""
+
+    def __init__(self):
+        display = Gdk.Display.get_default()
+        self.theme = Gtk.CssProvider()
+        self.corners = Gtk.CssProvider()
+        self.corners.load_from_string(CORNER_CSS)
+        prio = Gtk.STYLE_PROVIDER_PRIORITY_USER
+        Gtk.StyleContext.add_provider_for_display(display, self.theme, prio + 1)
+        Gtk.StyleContext.add_provider_for_display(display, self.corners, prio + 2)
+        self._pending = 0
+        self.iface = Gio.Settings.new("org.gnome.desktop.interface")
+        self.iface.connect("changed::color-scheme", self.schedule)
+        self.iface.connect("changed::gtk-theme", self.schedule)
+        self.monitor = Gio.File.new_for_path(GTK4_USER_CSS).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.monitor.connect("changed", self.schedule)
+
+    def schedule(self, *_):
+        if self._pending:
+            GLib.source_remove(self._pending)
+        self._pending = GLib.timeout_add(400, self.reload)
+
+    def reload(self):
+        self._pending = 0
+        try:
+            self.theme.load_from_path(GTK4_USER_CSS)
+        except GLib.Error:
+            pass
+        return False
+
+
+# ---------------------------------------------------------- top-bar icon --
+SNI_XML = """<node>
+ <interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="WindowId" type="i" access="read"/>
+  <property name="IconName" type="s" access="read"/>
+  <property name="IconThemePath" type="s" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="XAyatanaLabel" type="s" access="read"/>
+  <property name="XAyatanaLabelGuide" type="s" access="read"/>
+  <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+  <signal name="NewIcon"/>
+  <signal name="NewToolTip"/>
+  <signal name="NewStatus"><arg type="s"/></signal>
+  <signal name="XAyatanaNewLabel"><arg type="s"/><arg type="s"/></signal>
+ </interface>
+ <interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <property name="TextDirection" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout">
+   <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+   <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/>
+  </method>
+  <method name="GetGroupProperties">
+   <arg type="ai" direction="in"/><arg type="as" direction="in"/>
+   <arg type="a(ia{sv})" direction="out"/>
+  </method>
+  <method name="GetProperty">
+   <arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/>
+  </method>
+  <method name="Event">
+   <arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/>
+  </method>
+  <method name="EventGroup">
+   <arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/>
+  </method>
+  <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+  <method name="AboutToShowGroup">
+   <arg type="ai" direction="in"/><arg type="ai" direction="out"/><arg type="ai" direction="out"/>
+  </method>
+  <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+  <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
+ </interface>
+</node>"""
+
+TRAY_ICON_DIR = os.path.join(DATA_DIR, "icons")
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+MENU_OPEN, MENU_QUIT, MENU_COUNTDOWN = 1, 2, 4
+
+
+class TrayIcon:
+    """Top-bar icon (StatusNotifierItem, shown by the AppIndicator extension).
+    Click: menu with Open / Quit. Double-click: open the window."""
+
+    def __init__(self, app):
+        self.app = app
+        self.label = ""
+        self.revision = 1
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        node = Gio.DBusNodeInfo.new_for_xml(SNI_XML)
+        self.bus.register_object(SNI_PATH, node.lookup_interface("org.kde.StatusNotifierItem"),
+                                 self.sni_call, self.sni_prop, None)
+        self.bus.register_object(MENU_PATH, node.lookup_interface("com.canonical.dbusmenu"),
+                                 self.menu_call, self.menu_prop, None)
+        self.name = "org.kde.StatusNotifierItem-%d-1" % os.getpid()
+        Gio.bus_own_name_on_connection(self.bus, self.name, Gio.BusNameOwnerFlags.NONE, None, None)
+        Gio.bus_watch_name_on_connection(self.bus, "org.kde.StatusNotifierWatcher",
+                                         Gio.BusNameWatcherFlags.NONE, self.register, None)
+
+    def register(self, *_):
+        self.bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+                      GLib.Variant("(s)", (self.name,)), None, Gio.DBusCallFlags.NONE, -1,
+                      None, None)
+
+    # StatusNotifierItem
+    def sni_prop(self, _c, _s, _p, _i, prop):
+        v = {
+            "Category": ("s", "ApplicationStatus"), "Id": ("s", "daily-plan"),
+            "Title": ("s", "Daily Plan"), "Status": ("s", "Active"), "WindowId": ("i", 0),
+            "IconName": ("s", "daily-plan-tray-symbolic"), "IconThemePath": ("s", TRAY_ICON_DIR),
+            "ItemIsMenu": ("b", False), "Menu": ("o", MENU_PATH),
+            "ToolTip": ("(sa(iiay)ss)", ("", [], "Daily Plan", "")),
+            "XAyatanaLabel": ("s", self.label), "XAyatanaLabelGuide": ("s", ""),
+        }.get(prop)
+        return GLib.Variant(*v) if v else None
+
+    def sni_call(self, _c, _s, _p, _i, method, _params, inv):
+        if method in ("Activate", "SecondaryActivate"):
+            GLib.idle_add(lambda: (self.app.show_window(), False)[1])
+        inv.return_value(None)
+
+    # dbusmenu
+    def items(self):
+        def item(i, props):
+            return GLib.Variant("(ia{sv}av)", (i, props, []))
+        return [
+            item(MENU_OPEN, {"label": GLib.Variant("s", "Open Daily Plan")}),
+            item(3, {"type": GLib.Variant("s", "separator")}),
+            item(MENU_COUNTDOWN, {"label": GLib.Variant("s", "Show countdown"),
+                                  "toggle-type": GLib.Variant("s", "checkmark"),
+                                  "toggle-state": GLib.Variant("i", 1 if self.app.settings["countdown"] else 0)}),
+            item(MENU_QUIT, {"label": GLib.Variant("s", "Quit")}),
+        ]
+
+    def menu_prop(self, _c, _s, _p, _i, prop):
+        v = {"Version": ("u", 3), "TextDirection": ("s", "ltr"), "Status": ("s", "normal"),
+             "IconThemePath": ("as", [])}.get(prop)
+        return GLib.Variant(*v) if v else None
+
+    def menu_call(self, _c, _s, _p, _i, method, params, inv):
+        if method == "GetLayout":
+            root = (0, {"children-display": GLib.Variant("s", "submenu")}, self.items())
+            inv.return_value(GLib.Variant("(u(ia{sv}av))", (self.revision, root)))
+        elif method == "GetGroupProperties":
+            out = []
+            for c in self.items():
+                props = c.get_child_value(1)
+                out.append((c.get_child_value(0).get_int32(),
+                            {props.get_child_value(k).get_child_value(0).get_string():
+                             props.get_child_value(k).get_child_value(1).get_variant()
+                             for k in range(props.n_children())}))
+            want = params.unpack()[0]
+            out = [o for o in out if not want or o[0] in want]
+            inv.return_value(GLib.Variant("(a(ia{sv}))", (out,)))
+        elif method == "GetProperty":
+            inv.return_value(GLib.Variant("(v)", (GLib.Variant("s", ""),)))
+        elif method == "Event":
+            item_id, event = params.unpack()[:2]
+            if event == "clicked":
+                self.on_click(item_id)
+            inv.return_value(None)
+        elif method == "EventGroup":
+            for item_id, event, _d, _t in params.unpack()[0]:
+                if event == "clicked":
+                    self.on_click(item_id)
+            inv.return_value(GLib.Variant("(ai)", ([],)))
+        elif method == "AboutToShow":
+            inv.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "AboutToShowGroup":
+            inv.return_value(GLib.Variant("(aiai)", ([], [])))
+        else:
+            inv.return_value(None)
+
+    def set_label(self, text):
+        if text == self.label:
+            return
+        self.label = text
+        self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem", "XAyatanaNewLabel",
+                             GLib.Variant("(ss)", (text, "")))
+
+    def menu_changed(self):
+        self.revision += 1
+        self.bus.emit_signal(None, MENU_PATH, "com.canonical.dbusmenu", "LayoutUpdated",
+                             GLib.Variant("(ui)", (self.revision, 0)))
+
+    def on_click(self, item_id):
+        if item_id == MENU_COUNTDOWN:
+            GLib.idle_add(lambda: (self.app.toggle_countdown(), False)[1])
+        elif item_id == MENU_OPEN:
+            GLib.idle_add(lambda: (self.app.show_window(), False)[1])
+        elif item_id == MENU_QUIT:
+            GLib.idle_add(lambda: (self.app.quit(), False)[1])
+
+
+def now_iso():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------- UI --
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Daily Plan")
+        self.set_default_size(460, 720)
+        self.set_hide_on_close(True)  # closing keeps it in the top bar
+        self.day = dt.date.today()
+        self.data = load_day(self.day)
+
+        self.toast = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        self.toast.set_child(tv)
+        self.set_content(self.toast)
+
+        hb = Adw.HeaderBar()
+        prev_b = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Previous day")
+        prev_b.connect("clicked", lambda *_: self.go(self.day - dt.timedelta(days=1)))
+        next_b = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Next day")
+        next_b.connect("clicked", lambda *_: self.go(self.day + dt.timedelta(days=1)))
+        self.today_b = Gtk.Button(label="Today")
+        self.today_b.connect("clicked", lambda *_: self.go(dt.date.today()))
+        hb.pack_start(prev_b)
+        hb.pack_start(next_b)
+        hb.pack_start(self.today_b)
+
+        self.title = Adw.WindowTitle()
+        hb.set_title_widget(self.title)
+
+        hist_b = Gtk.Button(icon_name="document-open-recent-symbolic", tooltip_text="History")
+        hist_b.connect("clicked", self.show_history)
+        refresh_b = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload calendar")
+        refresh_b.connect("clicked", lambda *_: self.refresh_calendar())
+        hb.pack_end(hist_b)
+        hb.pack_end(refresh_b)
+        tv.add_top_bar(hb)
+
+        self.progress = Gtk.ProgressBar(margin_start=12, margin_end=12, margin_top=6)
+        tv.add_top_bar(self.progress)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        clamp = Adw.Clamp(maximum_size=640, margin_top=12, margin_bottom=24,
+                          margin_start=12, margin_end=12)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        clamp.set_child(self.box)
+        scroller.set_child(clamp)
+        tv.set_content(scroller)
+
+        self.render()
+        self.refresh_calendar()
+        GLib.timeout_add_seconds(60, self.tick)
+
+    # -- data -------------------------------------------------------------
+    def go(self, day):
+        self.day = day
+        self.data = load_day(day)
+        self.render()
+        if day >= dt.date.today() or not self.data["events"]:
+            self.refresh_calendar()
+
+    def tick(self):
+        # roll over to the new day at midnight if we were showing "today"
+        today = dt.date.today()
+        if self.day == today - dt.timedelta(days=1) and getattr(self, "_was_today", False):
+            self.go(today)
+        self._was_today = self.day == today
+        return True
+
+    def refresh_calendar(self):
+        day = self.day
+
+        def done(events):
+            if day != self.day:
+                return
+            if events is None:
+                self.toast.add_toast(Adw.Toast(title="Couldn't reach the calendar"))
+                return
+            self.merge_events(events)
+
+        fetch_events(day, done)
+
+    def merge_events(self, events):
+        if merge_into(self.day, self.data, events):
+            self.render()
+
+    def set_done(self, item, done):
+        item["done"] = done
+        if done:
+            item["done_at"] = now_iso()
+        else:
+            item.pop("done_at", None)
+        save_day(self.day, self.data)
+        self.update_progress()
+
+    # -- rendering ----------------------------------------------------------
+    def render(self):
+        child = self.box.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.box.remove(child)
+            child = nxt
+
+        today = dt.date.today()
+        label = {today: "Today", today - dt.timedelta(days=1): "Yesterday",
+                 today + dt.timedelta(days=1): "Tomorrow"}.get(self.day, self.day.strftime("%A"))
+        self.title.set_title(label)
+        self.title.set_subtitle(self.day.strftime("%a, %b %-d %Y"))
+        self.today_b.set_sensitive(self.day != today)
+
+        plan = Adw.PreferencesGroup(title="Plan")
+        if self.data["events"]:
+            for ev in self.data["events"]:
+                plan.add(self.make_row(ev, fmt_range(ev)))
+        else:
+            plan.add(Adw.ActionRow(title="No calendar events", subtitle="Loading, or nothing planned"))
+        self.box.append(plan)
+
+        extras = Adw.PreferencesGroup(title="Other tasks")
+        entry = Adw.EntryRow(title="Add a task…", show_apply_button=True)
+        entry.connect("apply", self.add_extra)
+        entry.connect("entry-activated", self.add_extra)
+        extras.add(entry)
+        for ex in self.data["extras"]:
+            extras.add(self.make_row(ex, None, removable=True))
+        self.box.append(extras)
+
+        self.update_progress()
+
+    def make_row(self, item, subtitle, removable=False):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(item["title"]))
+        if subtitle:
+            row.set_subtitle(subtitle)
+        check = Gtk.CheckButton(active=item.get("done", False), valign=Gtk.Align.CENTER)
+        check.add_css_class("selection-mode")
+        row.add_prefix(check)
+        row.set_activatable_widget(check)
+
+        def style(*_):
+            if check.get_active():
+                row.add_css_class("dim-label")
+            else:
+                row.remove_css_class("dim-label")
+
+        def toggled(*_):
+            self.set_done(item, check.get_active())
+            style()
+
+        check.connect("toggled", toggled)
+        style()
+        if removable:
+            rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text="Remove")
+            rm.add_css_class("flat")
+            rm.connect("clicked", lambda *_: self.remove_extra(item))
+            row.add_suffix(rm)
+        return row
+
+    def add_extra(self, entry):
+        text = entry.get_text().strip()
+        if not text:
+            return
+        self.data["extras"].append({"title": text, "done": False, "added": now_iso()})
+        save_day(self.day, self.data)
+        self.render()
+
+    def remove_extra(self, item):
+        self.data["extras"].remove(item)
+        save_day(self.day, self.data)
+        self.render()
+
+    def update_progress(self):
+        items = self.data["events"] + self.data["extras"]
+        n = sum(1 for i in items if i.get("done"))
+        self.progress.set_fraction(n / len(items) if items else 0)
+        self.progress.set_text("%d of %d done" % (n, len(items)))
+        self.progress.set_show_text(True)
+
+    # -- history ------------------------------------------------------------
+    def show_history(self, *_):
+        dlg = Adw.Window(transient_for=self, modal=True, title="History",
+                         default_width=400, default_height=560)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        clamp = Adw.Clamp(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        group = Adw.PreferencesGroup()
+        days = saved_days()
+        if not days:
+            group.add(Adw.ActionRow(title="Nothing saved yet"))
+        for day in days:
+            d = load_day(day)
+            items = d["events"] + d["extras"]
+            n = sum(1 for i in items if i.get("done"))
+            row = Adw.ActionRow(title=day.strftime("%a, %b %-d %Y"),
+                                subtitle="%d of %d done" % (n, len(items)), activatable=True)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda _r, day=day: (dlg.close(), self.go(day)))
+            group.add(row)
+        clamp.set_child(group)
+        scroller.set_child(clamp)
+        tv.set_content(scroller)
+        dlg.set_content(tv)
+        dlg.present()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+        self.start_hidden = False
+        self.win = None
+        self.settings = load_settings()
+        self.today = dt.date.today()
+        self.today_data = load_day(self.today)
+        SAVE_HOOKS.append(self.on_saved)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        self.hold()  # keep running (and the top-bar icon) with the window closed
+        self.theme = ThemeFollower()
+        try:
+            self.tray = TrayIcon(self)
+        except GLib.Error:
+            self.tray = None
+        self.update_label()
+        GLib.timeout_add_seconds(1, self.update_label)
+        GLib.timeout_add_seconds(2, self.refresh_today)
+        GLib.timeout_add_seconds(600, self.refresh_today)
+
+    # -- countdown in the top bar -------------------------------------------
+    def on_saved(self, day):
+        if day == self.today:
+            self.today_data = load_day(day)
+            self.update_label()
+
+    def update_label(self):
+        if dt.date.today() != self.today:  # midnight: switch to the new day
+            self.today = dt.date.today()
+            self.today_data = load_day(self.today)
+            self.refresh_today()
+        if self.tray:
+            text = countdown_text(self.today_data, time.time()) if self.settings["countdown"] else ""
+            self.tray.set_label(text)
+        return True
+
+    def toggle_countdown(self):
+        self.settings["countdown"] = not self.settings["countdown"]
+        save_settings(self.settings)
+        if self.tray:
+            self.tray.menu_changed()
+        self.update_label()
+
+    def refresh_today(self):
+        """Keep today's plan fresh even when the window was never opened."""
+        day = self.today
+
+        def done(events):
+            if events is None or day != self.today:
+                return
+            if self.win is not None and self.win.day == day:
+                self.win.merge_events(events)
+            else:
+                merge_into(day, load_day(day), events)
+
+        fetch_events(day, done)
+        return True
+
+    def do_activate(self):
+        if self.start_hidden:
+            self.start_hidden = False
+            return
+        self.show_window()
+
+    def show_window(self):
+        if self.win is None:
+            self.win = Window(self)
+        elif self.win.day != dt.date.today() and not self.win.get_visible():
+            self.win.go(dt.date.today())
+        self.win.present()
+
+
+if __name__ == "__main__":
+    app = App()
+    argv = [a for a in sys.argv if a != "--background"]
+    app.start_hidden = len(argv) != len(sys.argv)
+    sys.exit(app.run(argv))
