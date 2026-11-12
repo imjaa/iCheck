@@ -226,9 +226,33 @@ def fmt_range(ev):
 GTK4_USER_CSS = os.path.join(GLib.get_user_config_dir(), "gtk-4.0", "gtk.css")
 # The window background comes from the Orchis theme with 5px corners, while
 # libadwaita rounds the header 12px: match them so no square corner peeks out.
-CORNER_CSS = """
-window.csd:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-left):not(.tiled-right):not(.tiled-bottom) {
+FLOATING = ("window.csd:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top)"
+            ":not(.tiled-left):not(.tiled-right):not(.tiled-bottom)")
+CORNER_CSS = FLOATING + """ {
   border-radius: 12px;
+}
+""" + FLOATING + """ headerbar {
+  /* the desktop's gtk.css makes header bars square; round them like the window */
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+/* progress summary card */
+.icheck-summary { padding: 16px 18px 18px 18px; }
+.icheck-count { font-size: 20pt; font-weight: 800; }
+.icheck-total { font-size: 12pt; opacity: 0.6; }
+.icheck-pct { font-size: 13pt; font-weight: 700; color: #1685F5; }
+.icheck-summary.complete .icheck-pct { color: #2EB872; }
+progressbar.icheck-bar trough {
+  min-height: 10px; border-radius: 999px; border: none;
+  background-color: alpha(currentColor, 0.12);
+}
+progressbar.icheck-bar progress {
+  min-height: 10px; border-radius: 999px; border: none;
+  background-image: linear-gradient(to right, #0863DF, #36B5F1);
+}
+.icheck-summary.complete progressbar.icheck-bar progress {
+  background-image: linear-gradient(to right, #1E9E5A, #4CD48A);
 }
 """
 
@@ -456,6 +480,21 @@ def now_iso():
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
+def history_text():
+    """All saved days as an aligned table: Date / Task / Status."""
+    rows = []
+    for day in sorted(saved_days()):
+        d = load_day(day)
+        for item in d["events"] + d["extras"]:
+            rows.append((day.strftime("%m/%d/%Y"), item["title"],
+                         "Done" if item.get("done") else "Not done"))
+    head = ("Date", "Task", "Status")
+    w0 = max([len(head[0])] + [len(r[0]) for r in rows]) + 4
+    w1 = max([len(head[1])] + [len(r[1]) for r in rows]) + 4
+    lines = ["%-*s%-*s%s" % (w0, r[0], w1, r[1], r[2]) for r in [head] + rows]
+    return "\n".join(lines) + "\n"
+
+
 # --------------------------------------------------------------------- UI --
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
@@ -492,14 +531,15 @@ class Window(Adw.ApplicationWindow):
         hb.pack_end(refresh_b)
         tv.add_top_bar(hb)
 
-        self.progress = Gtk.ProgressBar(margin_start=12, margin_end=12, margin_top=6)
-        tv.add_top_bar(self.progress)
 
         scroller = Gtk.ScrolledWindow(vexpand=True)
         clamp = Adw.Clamp(maximum_size=640, margin_top=12, margin_bottom=24,
                           margin_start=12, margin_end=12)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        outer.append(self.make_summary())
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        clamp.set_child(self.box)
+        outer.append(self.box)
+        clamp.set_child(outer)
         scroller.set_child(clamp)
         tv.set_content(scroller)
 
@@ -625,23 +665,56 @@ class Window(Adw.ApplicationWindow):
         save_day(self.day, self.data)
         self.render()
 
+    def make_summary(self):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("card")
+        card.add_css_class("icheck-summary")
+        top = Gtk.Box(spacing=6)
+        self.count_label = Gtk.Label(xalign=0, valign=Gtk.Align.BASELINE)
+        self.count_label.add_css_class("icheck-count")
+        self.total_label = Gtk.Label(xalign=0, valign=Gtk.Align.BASELINE)
+        self.total_label.add_css_class("icheck-total")
+        self.pct_label = Gtk.Label(xalign=1, hexpand=True, valign=Gtk.Align.BASELINE)
+        self.pct_label.add_css_class("icheck-pct")
+        top.append(self.count_label)
+        top.append(self.total_label)
+        top.append(self.pct_label)
+        self.progress = Gtk.ProgressBar()
+        self.progress.add_css_class("icheck-bar")
+        card.append(top)
+        card.append(self.progress)
+        self.summary = card
+        return card
+
     def update_progress(self):
         items = self.data["events"] + self.data["extras"]
         n = sum(1 for i in items if i.get("done"))
-        self.progress.set_fraction(n / len(items) if items else 0)
-        self.progress.set_text("%d of %d done" % (n, len(items)))
-        self.progress.set_show_text(True)
+        frac = n / len(items) if items else 0
+        self.progress.set_fraction(frac)
+        self.count_label.set_label(str(n))
+        self.total_label.set_label("of %d done" % len(items))
+        left = len(items) - n
+        self.pct_label.set_label("%d%%" % round(frac * 100) if left else "All done 🎉")
+        if items and not left:
+            self.summary.add_css_class("complete")
+        else:
+            self.summary.remove_css_class("complete")
 
     # -- history ------------------------------------------------------------
     def show_history(self, *_):
         dlg = Adw.Window(transient_for=self, modal=True, title="History",
                          default_width=400, default_height=560)
         tv = Adw.ToolbarView()
-        tv.add_top_bar(Adw.HeaderBar())
+        hb = Adw.HeaderBar()
+        days = saved_days()
+        export_b = Gtk.Button(tooltip_text="Export history as a text file", sensitive=bool(days))
+        export_b.set_child(Adw.ButtonContent(icon_name="document-save-symbolic", label="Export"))
+        export_b.connect("clicked", lambda *_: self.export_history(dlg))
+        hb.pack_start(export_b)
+        tv.add_top_bar(hb)
         scroller = Gtk.ScrolledWindow(vexpand=True)
         clamp = Adw.Clamp(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
         group = Adw.PreferencesGroup()
-        days = saved_days()
         if not days:
             group.add(Adw.ActionRow(title="Nothing saved yet"))
         for day in days:
@@ -658,6 +731,28 @@ class Window(Adw.ApplicationWindow):
         tv.set_content(scroller)
         dlg.set_content(tv)
         dlg.present()
+
+    def export_history(self, parent):
+        fd = Gtk.FileDialog(title="Export history",
+                            initial_name="iCheck history %s.txt" % dt.date.today().isoformat())
+        docs = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
+        if docs and os.path.isdir(docs):
+            fd.set_initial_folder(Gio.File.new_for_path(docs))
+
+        def done(dialog, res):
+            try:
+                f = dialog.save_finish(res)
+            except GLib.Error:
+                return  # cancelled
+            try:
+                with open(f.get_path(), "w") as out:
+                    out.write(history_text())
+            except OSError as e:
+                self.toast.add_toast(Adw.Toast(title="Export failed: %s" % e.strerror))
+                return
+            self.toast.add_toast(Adw.Toast(title="Exported to %s" % f.get_basename()))
+
+        fd.save(parent, None, done)
 
 
 class App(Adw.Application):
