@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Daily Plan
+Comment=Top-bar icon for Daily Plan
+Exec=@BINDIR@/daily-plan --background
+Icon=io.github.imjaa.DailyPlan
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
