@@ -237,23 +237,42 @@ CORNER_CSS = FLOATING + """ {
   border-top-right-radius: 12px;
 }
 
-/* progress summary card */
+/* compact, even header bar buttons */
+headerbar.icheck { min-height: 42px; padding: 0 8px; }
+headerbar.icheck button {
+  min-height: 30px; min-width: 30px; padding: 0 6px; margin: 0 1px;
+  border-radius: 8px; border: none; box-shadow: none;
+}
+headerbar.icheck button image { -gtk-icon-size: 16px; }
+headerbar.icheck button.text-button { padding: 0 10px; font-weight: 600; }
+headerbar.icheck button:not(:hover):not(:active):not(:checked) { background: none; }
+headerbar.icheck windowcontrols { margin-left: 6px; }
+headerbar.icheck windowcontrols button {
+  min-height: 24px; min-width: 24px; padding: 0; margin: 0 2px; border-radius: 999px;
+}
+headerbar.icheck windowcontrols button image {
+  -gtk-icon-size: 12px; padding: 0; min-width: 0; min-height: 0;
+  background: none; box-shadow: none;
+}
+headerbar.icheck .title { font-size: 11pt; font-weight: 700; }
+headerbar.icheck .subtitle { font-size: 9pt; }
+
+/* progress summary card: neutral colours, fill is the text colour
+   (white on dark, near-black on light) */
 .icheck-summary { padding: 16px 18px 18px 18px; }
 .icheck-count { font-size: 20pt; font-weight: 800; }
 .icheck-total { font-size: 12pt; opacity: 0.6; }
-.icheck-pct { font-size: 13pt; font-weight: 700; color: #1685F5; }
-.icheck-summary.complete .icheck-pct { color: #2EB872; }
+.icheck-pct { font-size: 13pt; font-weight: 700; opacity: 0.85; }
 progressbar.icheck-bar trough {
-  min-height: 10px; border-radius: 999px; border: none;
-  background-color: alpha(currentColor, 0.12);
+  min-height: 8px; border-radius: 999px; border: none; box-shadow: none;
+  background-image: none; background-color: rgba(0, 0, 0, 0.12);
 }
 progressbar.icheck-bar progress {
-  min-height: 10px; border-radius: 999px; border: none;
-  background-image: linear-gradient(to right, #0863DF, #36B5F1);
+  min-height: 8px; border-radius: 999px; border: none; box-shadow: none;
+  background-image: none; background-color: #2b2b2b;
 }
-.icheck-summary.complete progressbar.icheck-bar progress {
-  background-image: linear-gradient(to right, #1E9E5A, #4CD48A);
-}
+.icheck-dark progressbar.icheck-bar trough { background-color: rgba(255, 255, 255, 0.14); }
+.icheck-dark progressbar.icheck-bar progress { background-color: #f2f2f2; }
 """
 
 
@@ -510,18 +529,22 @@ class Window(Adw.ApplicationWindow):
         self.set_content(self.toast)
 
         hb = Adw.HeaderBar()
+        hb.add_css_class("icheck")
         prev_b = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Previous day")
         prev_b.connect("clicked", lambda *_: self.go(self.day - dt.timedelta(days=1)))
         next_b = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Next day")
         next_b.connect("clicked", lambda *_: self.go(self.day + dt.timedelta(days=1)))
         self.today_b = Gtk.Button(label="Today")
         self.today_b.connect("clicked", lambda *_: self.go(dt.date.today()))
-        hb.pack_start(prev_b)
-        hb.pack_start(next_b)
         hb.pack_start(self.today_b)
 
-        self.title = Adw.WindowTitle()
-        hb.set_title_widget(self.title)
+        # ‹ Today / Nov 12, 2026 ›  in the middle
+        self.title = Adw.WindowTitle(width_request=120)
+        center = Gtk.Box(spacing=2)
+        center.append(prev_b)
+        center.append(self.title)
+        center.append(next_b)
+        hb.set_title_widget(center)
 
         hist_b = Gtk.Button(icon_name="document-open-recent-symbolic", tooltip_text="History")
         hist_b.connect("clicked", self.show_history)
@@ -601,7 +624,7 @@ class Window(Adw.ApplicationWindow):
         label = {today: "Today", today - dt.timedelta(days=1): "Yesterday",
                  today + dt.timedelta(days=1): "Tomorrow"}.get(self.day, self.day.strftime("%A"))
         self.title.set_title(label)
-        self.title.set_subtitle(self.day.strftime("%a, %b %-d %Y"))
+        self.title.set_subtitle(self.day.strftime("%b %-d, %Y"))
         self.today_b.set_sensitive(self.day != today)
 
         plan = Adw.PreferencesGroup(title="Plan")
@@ -684,6 +707,16 @@ class Window(Adw.ApplicationWindow):
         card.append(top)
         card.append(self.progress)
         self.summary = card
+        sm = Adw.StyleManager.get_default()
+
+        def on_dark(*_):
+            if sm.get_dark():
+                card.add_css_class("icheck-dark")
+            else:
+                card.remove_css_class("icheck-dark")
+
+        sm.connect("notify::dark", on_dark)
+        on_dark()
         return card
 
     def update_progress(self):
@@ -706,6 +739,7 @@ class Window(Adw.ApplicationWindow):
                          default_width=400, default_height=560)
         tv = Adw.ToolbarView()
         hb = Adw.HeaderBar()
+        hb.add_css_class("icheck")
         days = saved_days()
         tv.add_top_bar(hb)
         scroller = Gtk.ScrolledWindow(vexpand=True)
