@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Gocalche
+Name=iCheck
 Comment=Tick off today's calendar plan and keep a record
-Exec=@BINDIR@/daily-plan
-Icon=io.github.imjaa.DailyPlan
+Exec=@BINDIR@/icheck
+Icon=io.github.imjaa.iCheck
 Categories=Utility;Office;
 Keywords=todo;checklist;plan;calendar;tasks;
 StartupNotify=true
-StartupWMClass=io.github.imjaa.DailyPlan
+StartupWMClass=io.github.imjaa.iCheck

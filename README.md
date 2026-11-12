@@ -1,6 +1,6 @@
-<p align="center"><img src="data/icons/io.github.imjaa.DailyPlan.svg" width="128" alt="Listify logo"></p>
+<p align="center"><img src="data/icons/io.github.imjaa.iCheck.svg" width="128" alt="iCheck logo"></p>
 
-# Gocalche
+# iCheck
 
 A small GNOME app for Ubuntu that turns today's Google Calendar events into a
 checklist and keeps a record of what you finished each day.
@@ -10,7 +10,7 @@ checklist and keeps a record of what you finished each day.
 - Loads the day's events from GNOME's calendar (the same events as the clock
   menu, so any account added in Settings → Online Accounts works).
 - Tick plans off, add extra tasks, see "x of y done" progress.
-- Every day is saved to `~/.local/share/daily-plan/YYYY-MM-DD.json`, including
+- Every day is saved to `~/.local/share/icheck/YYYY-MM-DD.json`, including
   a copy of that day's events, so past days stay readable.
 - Day-by-day navigation and a History view.
 - Top-bar icon (via the AppIndicator extension) with a menu and a live
@@ -34,7 +34,7 @@ The Evolution calendar services must be enabled for events to load.
 
 | Path | What |
 |---|---|
-| `daily-plan` | The app (Python, GTK 4 + libadwaita) |
-| `data/io.github.imjaa.DailyPlan.desktop` | App launcher |
+| `icheck` | The app (Python, GTK 4 + libadwaita) |
+| `data/io.github.imjaa.iCheck.desktop` | App launcher |
 | `data/autostart/` | Starts the top-bar icon at login |
 | `data/icons/` | App icon / logo and top-bar icon |

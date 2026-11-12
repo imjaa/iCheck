@@ -1,8 +1,8 @@
 #!/usr/bin/python3
-"""Gocalche - tick off today's Google Calendar events and keep a record.
+"""iCheck - tick off today's Google Calendar events and keep a record.
 
 Events come from GNOME's calendar helper (the same source as the clock menu).
-What you tick is saved per day in ~/.local/share/daily-plan/YYYY-MM-DD.json,
+What you tick is saved per day in ~/.local/share/icheck/YYYY-MM-DD.json,
 together with a copy of that day's events, so past days stay readable even if
 the calendar changes later.
 """
@@ -18,8 +18,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-APP_ID = "io.github.imjaa.DailyPlan"
-DATA_DIR = os.path.join(GLib.get_user_data_dir(), "daily-plan")
+APP_ID = "io.github.imjaa.iCheck"
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "icheck")
 CAL_NAME = "org.gnome.Shell.CalendarServer"
 CAL_PATH = "/org/gnome/Shell/CalendarServer"
 
@@ -358,11 +358,11 @@ class TrayIcon:
     # StatusNotifierItem
     def sni_prop(self, _c, _s, _p, _i, prop):
         v = {
-            "Category": ("s", "ApplicationStatus"), "Id": ("s", "daily-plan"),
-            "Title": ("s", "Gocalche"), "Status": ("s", "Active"), "WindowId": ("i", 0),
-            "IconName": ("s", "gocalche-tray"), "IconThemePath": ("s", TRAY_ICON_DIR),
+            "Category": ("s", "ApplicationStatus"), "Id": ("s", "icheck"),
+            "Title": ("s", "iCheck"), "Status": ("s", "Active"), "WindowId": ("i", 0),
+            "IconName": ("s", "icheck-tray"), "IconThemePath": ("s", TRAY_ICON_DIR),
             "ItemIsMenu": ("b", False), "Menu": ("o", MENU_PATH),
-            "ToolTip": ("(sa(iiay)ss)", ("", [], "Gocalche", "")),
+            "ToolTip": ("(sa(iiay)ss)", ("", [], "iCheck", "")),
             "XAyatanaLabel": ("s", self.label), "XAyatanaLabelGuide": ("s", ""),
         }.get(prop)
         return GLib.Variant(*v) if v else None
@@ -377,7 +377,7 @@ class TrayIcon:
         def item(i, props):
             return GLib.Variant("(ia{sv}av)", (i, props, []))
         return [
-            item(MENU_OPEN, {"label": GLib.Variant("s", "Open Gocalche")}),
+            item(MENU_OPEN, {"label": GLib.Variant("s", "Open iCheck")}),
             item(3, {"type": GLib.Variant("s", "separator")}),
             item(MENU_NEXT, {"label": GLib.Variant("s", self.next_text),
                              "enabled": GLib.Variant("b", False)}),
@@ -459,7 +459,7 @@ def now_iso():
 # --------------------------------------------------------------------- UI --
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="Gocalche")
+        super().__init__(application=app, title="iCheck")
         self.set_default_size(460, 720)
         self.set_hide_on_close(True)  # closing keeps it in the top bar
         self.day = dt.date.today()

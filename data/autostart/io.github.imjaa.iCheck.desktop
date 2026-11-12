@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=iCheck
+Comment=Top-bar icon for iCheck
+Exec=@BINDIR@/icheck --background
+Icon=io.github.imjaa.iCheck
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
