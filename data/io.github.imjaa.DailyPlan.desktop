@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Daily Plan
+Name=Gocalche
 Comment=Tick off today's calendar plan and keep a record
 Exec=@BINDIR@/daily-plan
 Icon=io.github.imjaa.DailyPlan

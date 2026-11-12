@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Daily Plan - tick off today's Google Calendar events and keep a record.
+"""Gocalche - tick off today's Google Calendar events and keep a record.
 
 Events come from GNOME's calendar helper (the same source as the clock menu).
 What you tick is saved per day in ~/.local/share/daily-plan/YYYY-MM-DD.json,
@@ -359,10 +359,10 @@ class TrayIcon:
     def sni_prop(self, _c, _s, _p, _i, prop):
         v = {
             "Category": ("s", "ApplicationStatus"), "Id": ("s", "daily-plan"),
-            "Title": ("s", "Daily Plan"), "Status": ("s", "Active"), "WindowId": ("i", 0),
-            "IconName": ("s", "daily-plan-tray-symbolic"), "IconThemePath": ("s", TRAY_ICON_DIR),
+            "Title": ("s", "Gocalche"), "Status": ("s", "Active"), "WindowId": ("i", 0),
+            "IconName": ("s", "gocalche-tray"), "IconThemePath": ("s", TRAY_ICON_DIR),
             "ItemIsMenu": ("b", False), "Menu": ("o", MENU_PATH),
-            "ToolTip": ("(sa(iiay)ss)", ("", [], "Daily Plan", "")),
+            "ToolTip": ("(sa(iiay)ss)", ("", [], "Gocalche", "")),
             "XAyatanaLabel": ("s", self.label), "XAyatanaLabelGuide": ("s", ""),
         }.get(prop)
         return GLib.Variant(*v) if v else None
@@ -377,7 +377,7 @@ class TrayIcon:
         def item(i, props):
             return GLib.Variant("(ia{sv}av)", (i, props, []))
         return [
-            item(MENU_OPEN, {"label": GLib.Variant("s", "Open Daily Plan")}),
+            item(MENU_OPEN, {"label": GLib.Variant("s", "Open Gocalche")}),
             item(3, {"type": GLib.Variant("s", "separator")}),
             item(MENU_NEXT, {"label": GLib.Variant("s", self.next_text),
                              "enabled": GLib.Variant("b", False)}),
@@ -459,7 +459,7 @@ def now_iso():
 # --------------------------------------------------------------------- UI --
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="Daily Plan")
+        super().__init__(application=app, title="Gocalche")
         self.set_default_size(460, 720)
         self.set_hide_on_close(True)  # closing keeps it in the top bar
         self.day = dt.date.today()

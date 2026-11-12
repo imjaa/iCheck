@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Daily Plan
-Comment=Top-bar icon for Daily Plan
+Name=Gocalche
+Comment=Top-bar icon for Gocalche
 Exec=@BINDIR@/daily-plan --background
 Icon=io.github.imjaa.DailyPlan
 X-GNOME-Autostart-enabled=true

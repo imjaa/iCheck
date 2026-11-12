@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Daily Plan for the current user (no sudo needed).
+# Install Gocalche for the current user (no sudo needed).
 #   ./install.sh            install / update
 #   ./install.sh --remove   uninstall (your saved days are kept)
 set -eu
@@ -33,7 +33,8 @@ sed "s|@BINDIR@|$BINDIR|" "$SRC/data/$ID.desktop" > "$APPS/$ID.desktop"
 sed "s|@BINDIR@|$BINDIR|" "$SRC/data/autostart/$ID.desktop" > "$AUTOSTART/$ID.desktop"
 install -m 644 "$SRC/data/icons/$ID.svg" "$ICONS/$ID.svg"
 rm -f "$OLD_ICON"
-install -m 644 "$SRC/data/icons/daily-plan-tray-symbolic.svg" "$TRAY_ICONS/daily-plan-tray-symbolic.svg"
+rm -f "$TRAY_ICONS/daily-plan-tray-symbolic.svg" "$TRAY_ICONS/hicolor/scalable/apps/daily-plan-tray-symbolic.svg"  # old icon
+install -m 644 "$SRC/data/icons/gocalche-tray.svg" "$TRAY_ICONS/gocalche-tray.svg"
 # bump folder times so gnome-shell notices the new icon without a re-login
 touch "$HOME/.local/share/icons/hicolor" "$HOME/.local/share/icons/hicolor/scalable" "$ICONS"
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
@@ -43,4 +44,4 @@ update-desktop-database "$APPS" 2>/dev/null || true
 stop_running
 sleep 0.5
 setsid -f "$BINDIR/daily-plan" --background >/dev/null 2>&1 || true
-echo "Installed. Open \"Daily Plan\" from the app grid or the top-bar icon."
+echo "Installed. Open \"Gocalche\" from the app grid or the top-bar icon."

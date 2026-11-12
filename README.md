@@ -1,6 +1,6 @@
 <p align="center"><img src="data/icons/io.github.imjaa.DailyPlan.svg" width="128" alt="Listify logo"></p>
 
-# Listify — Daily Plan
+# Gocalche
 
 A small GNOME app for Ubuntu that turns today's Google Calendar events into a
 checklist and keeps a record of what you finished each day.
