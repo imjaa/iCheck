@@ -124,6 +124,16 @@ def countdown_text(data, now):
     return ""
 
 
+def next_plan_text(data, now):
+    """Menu line for the next plan that hasn't started yet."""
+    evs = [e for e in data["events"] if not e.get("done") and e["start"] > now
+           and e["end"] - e["start"] < 86400 - 3600]
+    if not evs:
+        return "No more plans today"
+    e = min(evs, key=lambda e: e["start"])
+    return "Next: %s · %s" % (short(e["title"], 32), fmt_time(e["start"]))
+
+
 def saved_days():
     try:
         names = os.listdir(DATA_DIR)
@@ -316,7 +326,7 @@ SNI_XML = """<node>
 TRAY_ICON_DIR = os.path.join(DATA_DIR, "icons")
 SNI_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
-MENU_OPEN, MENU_QUIT, MENU_COUNTDOWN = 1, 2, 4
+MENU_OPEN, MENU_QUIT, MENU_COUNTDOWN, MENU_NEXT = 1, 2, 4, 5
 
 
 class TrayIcon:
@@ -326,6 +336,7 @@ class TrayIcon:
     def __init__(self, app):
         self.app = app
         self.label = ""
+        self.next_text = ""
         self.revision = 1
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         node = Gio.DBusNodeInfo.new_for_xml(SNI_XML)
@@ -368,6 +379,8 @@ class TrayIcon:
         return [
             item(MENU_OPEN, {"label": GLib.Variant("s", "Open Daily Plan")}),
             item(3, {"type": GLib.Variant("s", "separator")}),
+            item(MENU_NEXT, {"label": GLib.Variant("s", self.next_text),
+                             "enabled": GLib.Variant("b", False)}),
             item(MENU_COUNTDOWN, {"label": GLib.Variant("s", "Show countdown"),
                                   "toggle-type": GLib.Variant("s", "checkmark"),
                                   "toggle-state": GLib.Variant("i", 1 if self.app.settings["countdown"] else 0)}),
@@ -419,6 +432,11 @@ class TrayIcon:
         self.label = text
         self.bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem", "XAyatanaNewLabel",
                              GLib.Variant("(ss)", (text, "")))
+
+    def set_next(self, text):
+        if text != self.next_text:
+            self.next_text = text
+            self.menu_changed()
 
     def menu_changed(self):
         self.revision += 1
@@ -680,6 +698,7 @@ class App(Adw.Application):
         if self.tray:
             text = countdown_text(self.today_data, time.time()) if self.settings["countdown"] else ""
             self.tray.set_label(text)
+            self.tray.set_next(next_plan_text(self.today_data, time.time()))
         return True
 
     def toggle_countdown(self):
