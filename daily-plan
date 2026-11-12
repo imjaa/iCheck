@@ -738,6 +738,7 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
+    GLib.set_prgname(APP_ID)  # window class must match the launcher for the dock icon
     app = App()
     argv = [a for a in sys.argv if a != "--background"]
     app.start_hidden = len(argv) != len(sys.argv)

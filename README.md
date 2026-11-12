@@ -1,4 +1,4 @@
-<p align="center"><img src="data/icons/io.github.imjaa.DailyPlan.png" width="128" alt="Listify logo"></p>
+<p align="center"><img src="data/icons/io.github.imjaa.DailyPlan.svg" width="128" alt="Listify logo"></p>
 
 # Listify — Daily Plan
 
