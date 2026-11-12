@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Daily Plan
+Comment=Tick off today's calendar plan and keep a record
+Exec=@BINDIR@/daily-plan
+Icon=io.github.imjaa.DailyPlan
+Categories=Utility;Office;
+Keywords=todo;checklist;plan;calendar;tasks;
+StartupNotify=true
+StartupWMClass=io.github.imjaa.DailyPlan
