@@ -480,10 +480,10 @@ def now_iso():
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
-def history_text():
-    """All saved days as an aligned table: Date / Task / Status."""
+def history_text(days):
+    """The given days as an aligned table: Date / Task / Status."""
     rows = []
-    for day in sorted(saved_days()):
+    for day in sorted(days):
         d = load_day(day)
         for item in d["events"] + d["extras"]:
             rows.append((day.strftime("%m/%d/%Y"), item["title"],
@@ -707,10 +707,6 @@ class Window(Adw.ApplicationWindow):
         tv = Adw.ToolbarView()
         hb = Adw.HeaderBar()
         days = saved_days()
-        export_b = Gtk.Button(tooltip_text="Export history as a text file", sensitive=bool(days))
-        export_b.set_child(Adw.ButtonContent(icon_name="document-save-symbolic", label="Export"))
-        export_b.connect("clicked", lambda *_: self.export_history(dlg))
-        hb.pack_start(export_b)
         tv.add_top_bar(hb)
         scroller = Gtk.ScrolledWindow(vexpand=True)
         clamp = Adw.Clamp(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
@@ -723,6 +719,11 @@ class Window(Adw.ApplicationWindow):
             n = sum(1 for i in items if i.get("done"))
             row = Adw.ActionRow(title=day.strftime("%a, %b %-d %Y"),
                                 subtitle="%d of %d done" % (n, len(items)), activatable=True)
+            export_b = Gtk.Button(icon_name="document-save-symbolic", valign=Gtk.Align.CENTER,
+                                  tooltip_text="Export this day as a text file")
+            export_b.add_css_class("flat")
+            export_b.connect("clicked", lambda _b, day=day: self.export_day(dlg, day))
+            row.add_suffix(export_b)
             row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
             row.connect("activated", lambda _r, day=day: (dlg.close(), self.go(day)))
             group.add(row)
@@ -732,9 +733,9 @@ class Window(Adw.ApplicationWindow):
         dlg.set_content(tv)
         dlg.present()
 
-    def export_history(self, parent):
-        fd = Gtk.FileDialog(title="Export history",
-                            initial_name="iCheck history %s.txt" % dt.date.today().isoformat())
+    def export_day(self, parent, day):
+        fd = Gtk.FileDialog(title="Export %s" % day.strftime("%b %-d, %Y"),
+                            initial_name="iCheck %s.txt" % day.isoformat())
         docs = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
         if docs and os.path.isdir(docs):
             fd.set_initial_folder(Gio.File.new_for_path(docs))
@@ -746,7 +747,7 @@ class Window(Adw.ApplicationWindow):
                 return  # cancelled
             try:
                 with open(f.get_path(), "w") as out:
-                    out.write(history_text())
+                    out.write(history_text([day]))
             except OSError as e:
                 self.toast.add_toast(Adw.Toast(title="Export failed: %s" % e.strerror))
                 return
