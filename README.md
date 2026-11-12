@@ -1,3 +1,5 @@
+<p align="center"><img src="data/icons/io.github.imjaa.DailyPlan.png" width="128" alt="Listify logo"></p>
+
 # Listify — Daily Plan
 
 A small GNOME app for Ubuntu that turns today's Google Calendar events into a
@@ -35,4 +37,4 @@ The Evolution calendar services must be enabled for events to load.
 | `daily-plan` | The app (Python, GTK 4 + libadwaita) |
 | `data/io.github.imjaa.DailyPlan.desktop` | App launcher |
 | `data/autostart/` | Starts the top-bar icon at login |
-| `data/icons/` | App icon (from the WhiteSur icon theme, GPL-3.0) and top-bar icon |
+| `data/icons/` | App icon / logo and top-bar icon |

@@ -7,10 +7,11 @@ set -eu
 SRC=$(cd "$(dirname "$0")" && pwd)
 BINDIR="$HOME/.local/bin"
 APPS="$HOME/.local/share/applications"
-ICONS="$HOME/.local/share/icons/hicolor/scalable/apps"
+ICONS="$HOME/.local/share/icons/hicolor/512x512/apps"
 TRAY_ICONS="$HOME/.local/share/daily-plan/icons"
 AUTOSTART="$HOME/.config/autostart"
 ID=io.github.imjaa.DailyPlan
+OLD_ICON="$HOME/.local/share/icons/hicolor/scalable/apps/$ID.svg"  # earlier versions
 
 stop_running() {
     for pid in $(pgrep -f "^/usr/bin/python3 $BINDIR/daily-plan" || true); do
@@ -20,7 +21,7 @@ stop_running() {
 
 if [ "${1:-}" = "--remove" ]; then
     stop_running
-    rm -f "$BINDIR/daily-plan" "$APPS/$ID.desktop" "$AUTOSTART/$ID.desktop" "$ICONS/$ID.svg"
+    rm -f "$BINDIR/daily-plan" "$APPS/$ID.desktop" "$AUTOSTART/$ID.desktop" "$ICONS/$ID.png" "$OLD_ICON"
     rm -rf "$TRAY_ICONS"
     echo "Removed. Saved days are still in ~/.local/share/daily-plan/"
     exit 0
@@ -30,7 +31,8 @@ mkdir -p "$BINDIR" "$APPS" "$ICONS" "$TRAY_ICONS" "$AUTOSTART"
 install -m 755 "$SRC/daily-plan" "$BINDIR/daily-plan"
 sed "s|@BINDIR@|$BINDIR|" "$SRC/data/$ID.desktop" > "$APPS/$ID.desktop"
 sed "s|@BINDIR@|$BINDIR|" "$SRC/data/autostart/$ID.desktop" > "$AUTOSTART/$ID.desktop"
-install -m 644 "$SRC/data/icons/$ID.svg" "$ICONS/$ID.svg"
+install -m 644 "$SRC/data/icons/$ID.png" "$ICONS/$ID.png"
+rm -f "$OLD_ICON"
 install -m 644 "$SRC/data/icons/daily-plan-tray-symbolic.svg" "$TRAY_ICONS/daily-plan-tray-symbolic.svg"
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
