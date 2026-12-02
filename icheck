@@ -9,6 +9,7 @@ the calendar changes later.
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 
@@ -16,7 +17,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 APP_ID = "io.github.imjaa.iCheck"
 DATA_DIR = os.path.join(GLib.get_user_data_dir(), "icheck")
@@ -37,6 +38,7 @@ def load_day(day):
         d = {}
     d.setdefault("events", [])
     d.setdefault("extras", [])
+    d.setdefault("note", "")
     return d
 
 
@@ -65,9 +67,15 @@ def merge_into(day, data, events):
         ev["done"] = bool(prev and prev.get("done"))
         if prev and prev.get("done_at"):
             ev["done_at"] = prev["done_at"]
+        if prev and prev.get("not_done"):
+            ev["not_done"] = True
+            if prev.get("not_done_at"):
+                ev["not_done_at"] = prev["not_done_at"]
+        if prev and prev.get("note"):
+            ev["note"] = prev["note"]
         merged.append(ev)
-    # keep events that vanished from the calendar if they were ticked
-    merged += [e for e in old.values() if e.get("done")]
+    # keep events that vanished from the calendar if they were ticked or noted
+    merged += [e for e in old.values() if e.get("done") or e.get("not_done") or e.get("note")]
     merged.sort(key=lambda x: (x["start"], x["title"]))
     if merged == data["events"]:
         return False
@@ -97,6 +105,103 @@ def save_settings(s):
     os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)
 
 
+# -------------------------------------------------------------- reminders --
+REMINDERS_FILE = os.path.join(DATA_DIR, "reminders.json")
+REMINDER_DEFAULTS = {"name": "", "message": "", "every": 30, "unit": "min",
+                     "window": False, "from": "09:00", "to": "18:00",
+                     "enabled": True, "next": 0}
+MISSED_GRACE = 600  # a reminder more than 10 min overdue (laptop asleep/off) is skipped
+
+
+def load_reminders():
+    try:
+        with open(REMINDERS_FILE) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = []
+    out = []
+    for r in raw if isinstance(raw, list) else []:
+        if isinstance(r, dict) and isinstance(r.get("id"), int):
+            out.append({**REMINDER_DEFAULTS, **r})
+    return out
+
+
+def save_reminders(reminders):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(REMINDERS_FILE + ".tmp", "w") as f:
+        json.dump(reminders, f, indent=1, ensure_ascii=False)
+    os.replace(REMINDERS_FILE + ".tmp", REMINDERS_FILE)
+
+
+def hm_minutes(text):
+    try:
+        h, m = text.split(":")
+        return (int(h) % 24) * 60 + int(m) % 60
+    except (ValueError, AttributeError):
+        return 0
+
+
+def reminder_step(r):
+    return max(1, int(r["every"])) * (3600 if r["unit"] == "hour" else 60)
+
+
+def in_window(r, ts):
+    """Is ts inside the reminder's active hours? (windows may cross midnight)"""
+    if not r["window"]:
+        return True
+    f, t = hm_minutes(r["from"]), hm_minutes(r["to"])
+    lt = time.localtime(ts)
+    m = lt.tm_hour * 60 + lt.tm_min
+    if f == t:
+        return True
+    return f <= m <= t if f < t else (m >= f or m <= t)
+
+
+def window_start_after(r, ts):
+    d = dt.datetime.fromtimestamp(ts)
+    f = hm_minutes(r["from"])
+    start = d.replace(hour=f // 60, minute=f % 60, second=0, microsecond=0)
+    if start <= d:
+        start += dt.timedelta(days=1)
+    return start.timestamp()
+
+
+def next_due(r, base):
+    """When the reminder goes off next, one interval after base; outside the
+    active hours it waits for the next time they start."""
+    cand = base + reminder_step(r)
+    return cand if in_window(r, cand) else window_start_after(r, cand)
+
+
+def fmt_hm(text):
+    m = hm_minutes(text)
+    return dt.time(m // 60, m % 60).strftime("%-I:%M %p")
+
+
+def fmt_when(ts):
+    d, today = dt.date.fromtimestamp(ts), dt.date.today()
+    if d == today:
+        return fmt_time(ts)
+    if d == today + dt.timedelta(days=1):
+        return fmt_time(ts) + " tomorrow"
+    return fmt_time(ts) + d.strftime(" %a")
+
+
+def fmt_every(r):
+    n = max(1, int(r["every"]))
+    if r["unit"] == "hour":
+        return "Every hour" if n == 1 else "Every %d hours" % n
+    return "Every minute" if n == 1 else "Every %d min" % n
+
+
+def reminder_schedule_text(r):
+    parts = [fmt_every(r)]
+    if r["window"]:
+        parts.append("%s – %s" % (fmt_hm(r["from"]), fmt_hm(r["to"])))
+    parts.append("next at " + fmt_when(r["next"]) if r["enabled"] and r["next"] else "Off")
+    return " · ".join(parts)
+
+
 def fmt_left(secs):
     secs = max(0, int(secs))
     h, rem = divmod(secs, 3600)
@@ -108,10 +213,28 @@ def short(title, n=22):
     return title if len(title) <= n else title[:n - 1].rstrip() + "…"
 
 
+def marked(item):
+    """Ticked off, or marked as not done: either way it's settled."""
+    return bool(item.get("done") or item.get("not_done"))
+
+
+def status_text(item):
+    if item.get("done"):
+        return "Done"
+    return "Not done" if item.get("not_done") else "Not marked"
+
+
+def count_text(items):
+    """'3 of 5 done' plus ' · 1 not done' when some are marked not done."""
+    n = sum(1 for i in items if i.get("done"))
+    miss = sum(1 for i in items if i.get("not_done"))
+    return "%d of %d done" % (n, len(items)) + (" · %d not done" % miss if miss else "")
+
+
 def countdown_text(data, now):
     """'Lunch 42:15' for the plan running now, 'Dinner in 12:30' for the next
     one, '' when nothing is left. Ticked-off plans are skipped."""
-    evs = [e for e in data["events"] if not e.get("done") and e["end"] > e["start"]
+    evs = [e for e in data["events"] if not marked(e) and e["end"] > e["start"]
            and e["end"] - e["start"] < 86400 - 3600]  # skip all-day events
     running = [e for e in evs if e["start"] <= now < e["end"]]
     if running:
@@ -126,7 +249,7 @@ def countdown_text(data, now):
 
 def next_plan_text(data, now):
     """Menu line for the next plan that hasn't started yet."""
-    evs = [e for e in data["events"] if not e.get("done") and e["start"] > now
+    evs = [e for e in data["events"] if not marked(e) and e["start"] > now
            and e["end"] - e["start"] < 86400 - 3600]
     if not evs:
         return "No more plans today"
@@ -243,9 +366,13 @@ headerbar.icheck button {
   min-height: 30px; min-width: 30px; padding: 0 6px; margin: 0 1px;
   border-radius: 8px; border: none; box-shadow: none;
 }
-headerbar.icheck button image { -gtk-icon-size: 16px; }
+headerbar.icheck button image { -gtk-icon-size: 14px; }
 headerbar.icheck button.text-button { padding: 0 10px; font-weight: 600; }
 headerbar.icheck button:not(:hover):not(:active):not(:checked) { background: none; }
+headerbar.icheck button.suggested-action,
+headerbar.icheck button.suggested-action:not(:hover):not(:active):not(:checked) {
+  background: @accent_bg_color; color: @accent_fg_color;
+}
 headerbar.icheck windowcontrols { margin-left: 6px; }
 headerbar.icheck windowcontrols button {
   min-height: 24px; min-width: 24px; padding: 0; margin: 0 2px; border-radius: 999px;
@@ -273,6 +400,23 @@ progressbar.icheck-bar progress {
 }
 .icheck-dark progressbar.icheck-bar trough { background-color: rgba(255, 255, 255, 0.14); }
 .icheck-dark progressbar.icheck-bar progress { background-color: #f2f2f2; }
+
+/* notes: the day's note card and the per-task note popover */
+.icheck-note { padding: 4px; }
+textview.icheck-note-text, textview.icheck-note-text text { background: transparent; }
+textview.icheck-note-text { padding: 10px 12px; }
+.icheck-note-hint { opacity: 0.55; padding: 10px 12px; }
+/* "not done" (X) button next to each checkbox, and rows marked not done */
+button.icheck-miss {
+  min-width: 24px; min-height: 24px; padding: 0; border-radius: 999px;
+  background: none; border: none; box-shadow: none; opacity: 0.4;
+}
+button.icheck-miss image { -gtk-icon-size: 12px; }
+button.icheck-miss:hover { opacity: 0.8; background: alpha(currentColor, 0.08); }
+button.icheck-miss:checked { opacity: 1; background: @error_bg_color; color: @error_fg_color; }
+row.icheck-not-done .title { text-decoration: line-through; opacity: 0.6; }
+menubutton.icheck-has-note { opacity: 1; }
+menubutton.icheck-no-note:not(:hover) { opacity: 0.4; }
 """
 
 
@@ -370,6 +514,8 @@ TRAY_ICON_DIR = os.path.join(DATA_DIR, "icons")
 SNI_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
 MENU_OPEN, MENU_QUIT, MENU_COUNTDOWN, MENU_NEXT = 1, 2, 4, 5
+MENU_REMINDERS, MENU_SEP2, MENU_REM_HEAD = 6, 7, 8
+MENU_REMINDER_BASE = 1000  # + reminder id: one on/off item per reminder
 
 
 class TrayIcon:
@@ -427,6 +573,16 @@ class TrayIcon:
             item(MENU_COUNTDOWN, {"label": GLib.Variant("s", "Show countdown"),
                                   "toggle-type": GLib.Variant("s", "checkmark"),
                                   "toggle-state": GLib.Variant("i", 1 if self.app.settings["countdown"] else 0)}),
+            item(MENU_SEP2, {"type": GLib.Variant("s", "separator")}),
+        ] + ([item(MENU_REM_HEAD, {"label": GLib.Variant("s", "Reminders"),
+                                   "enabled": GLib.Variant("b", False)})] if self.app.reminders else []) + [
+            item(MENU_REMINDER_BASE + r["id"],
+                 {"label": GLib.Variant("s", short(r["name"], 32)),
+                  "toggle-type": GLib.Variant("s", "checkmark"),
+                  "toggle-state": GLib.Variant("i", 1 if r["enabled"] else 0)})
+            for r in self.app.reminders
+        ] + [
+            item(MENU_REMINDERS, {"label": GLib.Variant("s", "Manage reminders…")}),
             item(MENU_QUIT, {"label": GLib.Variant("s", "Quit")}),
         ]
 
@@ -487,7 +643,11 @@ class TrayIcon:
                              GLib.Variant("(ui)", (self.revision, 0)))
 
     def on_click(self, item_id):
-        if item_id == MENU_COUNTDOWN:
+        if item_id >= MENU_REMINDER_BASE:
+            GLib.idle_add(lambda: (self.app.toggle_reminder(item_id - MENU_REMINDER_BASE), False)[1])
+        elif item_id == MENU_REMINDERS:
+            GLib.idle_add(lambda: (self.app.show_reminders(), False)[1])
+        elif item_id == MENU_COUNTDOWN:
             GLib.idle_add(lambda: (self.app.toggle_countdown(), False)[1])
         elif item_id == MENU_OPEN:
             GLib.idle_add(lambda: (self.app.show_window(), False)[1])
@@ -499,22 +659,88 @@ def now_iso():
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
+def one_line(text):
+    return " / ".join(l.strip() for l in text.strip().splitlines() if l.strip())
+
+
 def history_text(days):
-    """The given days as an aligned table: Date / Task / Status."""
-    rows = []
+    """The given days as an aligned table: Date / Task / Status (/ Note),
+    followed by each day's note."""
+    rows, notes = [], []
     for day in sorted(days):
         d = load_day(day)
         for item in d["events"] + d["extras"]:
             rows.append((day.strftime("%m/%d/%Y"), item["title"],
-                         "Done" if item.get("done") else "Not done"))
-    head = ("Date", "Task", "Status")
+                         status_text(item),
+                         one_line(item.get("note", ""))))
+        if d["note"].strip():
+            notes.append((day, d["note"].strip()))
+    head = ("Date", "Task", "Status", "Note")
+    with_notes = any(r[3] for r in rows)
     w0 = max([len(head[0])] + [len(r[0]) for r in rows]) + 4
     w1 = max([len(head[1])] + [len(r[1]) for r in rows]) + 4
-    lines = ["%-*s%-*s%s" % (w0, r[0], w1, r[1], r[2]) for r in [head] + rows]
-    return "\n".join(lines) + "\n"
+    w2 = max([len(head[2])] + [len(r[2]) for r in rows]) + 4
+    if with_notes:
+        lines = ["%-*s%-*s%-*s%s" % (w0, r[0], w1, r[1], w2, r[2], r[3]) for r in [head] + rows]
+    else:
+        lines = ["%-*s%-*s%s" % (w0, r[0], w1, r[1], r[2]) for r in [head] + rows]
+    for day, note in notes:
+        lines += ["", "Note (%s):" % day.strftime("%m/%d/%Y"), note]
+    return "\n".join(l.rstrip() for l in lines) + "\n"
+
+
+def note_subtitle(base, note):
+    """Row subtitle (markup): the time range and/or the note's first line."""
+    parts = [GLib.markup_escape_text(base)] if base else []
+    first = one_line(note)
+    if first:
+        parts.append("✎ " + GLib.markup_escape_text(short(first, 60)))
+    return "\n".join(parts)
 
 
 # --------------------------------------------------------------------- UI --
+def _svg_width(path):
+    try:
+        with open(path) as f:
+            m = re.search(r'<svg[^>]*?\swidth="([\d.]+)', f.read(2048))
+        return float(m.group(1)) if m else 0
+    except OSError:
+        return 0
+
+
+def _parent_themes(theme):
+    """Themes the icon theme inherits from, nearest first."""
+    for d in theme.get_search_path():
+        kf = GLib.KeyFile()
+        try:
+            kf.load_from_file(os.path.join(d, theme.get_theme_name(), "index.theme"),
+                              GLib.KeyFileFlags.NONE)
+            return [t for t in kf.get_string("Icon Theme", "Inherits").split(",") if t]
+        except GLib.Error:
+            continue
+    return []
+
+
+def header_button(icon, tooltip):
+    """A header bar button with a 16px icon. Panel icon themes (WhiteSur-Panel)
+    replace some icons with padded 24px top-bar versions that come out tiny in
+    a 16px button; use the parent theme's regular icon for those."""
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    found = theme.lookup_icon(icon, None, 16, 1, Gtk.TextDirection.NONE, 0)
+    path = found.get_file().get_path() if found.get_file() else None
+    image = None
+    if path and _svg_width(path) > 16:
+        for parent in _parent_themes(theme):
+            alt = Gtk.IconTheme(theme_name=parent).lookup_icon(
+                icon, None, 16, 1, Gtk.TextDirection.NONE, 0)
+            alt_path = alt.get_file().get_path() if alt.get_file() else None
+            if alt_path and 0 < _svg_width(alt_path) <= 16:
+                # a file icon follows -gtk-icon-size and is recoloured (*-symbolic.svg)
+                image = Gtk.Image.new_from_gicon(Gio.FileIcon.new(alt.get_file()))
+                break
+    return Gtk.Button(child=image or Gtk.Image.new_from_icon_name(icon), tooltip_text=tooltip)
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="iCheck")
@@ -523,6 +749,7 @@ class Window(Adw.ApplicationWindow):
         self.day = dt.date.today()
         self.data = load_day(self.day)
 
+        self._rem_dlg = None
         self.toast = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
         self.toast.set_child(tv)
@@ -530,9 +757,9 @@ class Window(Adw.ApplicationWindow):
 
         hb = Adw.HeaderBar()
         hb.add_css_class("icheck")
-        prev_b = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Previous day")
+        prev_b = header_button("go-previous-symbolic", "Previous day")
         prev_b.connect("clicked", lambda *_: self.go(self.day - dt.timedelta(days=1)))
-        next_b = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Next day")
+        next_b = header_button("go-next-symbolic", "Next day")
         next_b.connect("clicked", lambda *_: self.go(self.day + dt.timedelta(days=1)))
         self.today_b = Gtk.Button(label="Today")
         self.today_b.connect("clicked", lambda *_: self.go(dt.date.today()))
@@ -546,11 +773,14 @@ class Window(Adw.ApplicationWindow):
         center.append(next_b)
         hb.set_title_widget(center)
 
-        hist_b = Gtk.Button(icon_name="document-open-recent-symbolic", tooltip_text="History")
+        hist_b = header_button("document-open-recent-symbolic", "History")
         hist_b.connect("clicked", self.show_history)
-        refresh_b = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload calendar")
+        refresh_b = header_button("view-refresh-symbolic", "Reload calendar")
         refresh_b.connect("clicked", lambda *_: self.refresh_calendar())
+        rem_b = header_button("alarm-symbolic", "Reminders")
+        rem_b.connect("clicked", self.show_reminders)
         hb.pack_end(hist_b)
+        hb.pack_end(rem_b)
         hb.pack_end(refresh_b)
         tv.add_top_bar(hb)
 
@@ -562,19 +792,24 @@ class Window(Adw.ApplicationWindow):
         outer.append(self.make_summary())
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         outer.append(self.box)
+        outer.append(self.make_note())
         clamp.set_child(outer)
         scroller.set_child(clamp)
         tv.set_content(scroller)
 
         self.render()
+        self.load_note()
         self.refresh_calendar()
         GLib.timeout_add_seconds(60, self.tick)
+        self.connect("close-request", lambda *_: (self.flush_note(), False)[1])
 
     # -- data -------------------------------------------------------------
     def go(self, day):
+        self.flush_note()
         self.day = day
         self.data = load_day(day)
         self.render()
+        self.load_note()
         if day >= dt.date.today() or not self.data["events"]:
             self.refresh_calendar()
 
@@ -603,12 +838,19 @@ class Window(Adw.ApplicationWindow):
         if merge_into(self.day, self.data, events):
             self.render()
 
-    def set_done(self, item, done):
-        item["done"] = done
-        if done:
-            item["done_at"] = now_iso()
-        else:
-            item.pop("done_at", None)
+    def set_state(self, item, state):
+        """state: "done", "not_done" or None (not marked)."""
+        for key in ("done", "not_done"):
+            if state == key:
+                if not item.get(key):
+                    item[key] = True
+                    item[key + "_at"] = now_iso()
+            else:
+                item.pop(key + "_at", None)
+                if key == "done":
+                    item["done"] = False
+                else:
+                    item.pop("not_done", None)
         save_day(self.day, self.data)
         self.update_progress()
 
@@ -647,26 +889,46 @@ class Window(Adw.ApplicationWindow):
         self.update_progress()
 
     def make_row(self, item, subtitle, removable=False):
-        row = Adw.ActionRow(title=GLib.markup_escape_text(item["title"]))
-        if subtitle:
-            row.set_subtitle(subtitle)
-        check = Gtk.CheckButton(active=item.get("done", False), valign=Gtk.Align.CENTER)
+        row = Adw.ActionRow(title=GLib.markup_escape_text(item["title"]), subtitle_lines=3)
+        row.set_subtitle(note_subtitle(subtitle, item.get("note", "")))
+        check = Gtk.CheckButton(active=item.get("done", False), valign=Gtk.Align.CENTER,
+                                tooltip_text="Done")
         check.add_css_class("selection-mode")
-        row.add_prefix(check)
+        miss = Gtk.ToggleButton(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
+                                active=bool(item.get("not_done")) and not item.get("done"),
+                                tooltip_text="Not done")
+        miss.add_css_class("icheck-miss")
+        marks = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER)
+        marks.append(check)
+        marks.append(miss)
+        row.add_prefix(marks)
         row.set_activatable_widget(check)
+        busy = [False]
 
-        def style(*_):
-            if check.get_active():
-                row.add_css_class("dim-label")
-            else:
-                row.remove_css_class("dim-label")
+        def style():
+            for cls, on in (("dim-label", check.get_active()),
+                            ("icheck-not-done", miss.get_active())):
+                if on:
+                    row.add_css_class(cls)
+                else:
+                    row.remove_css_class(cls)
 
-        def toggled(*_):
-            self.set_done(item, check.get_active())
+        def toggled(button):
+            if busy[0]:
+                return
+            busy[0] = True
+            other = miss if button is check else check
+            if button.get_active():
+                other.set_active(False)  # done and not done exclude each other
+            busy[0] = False
+            state = "done" if check.get_active() else "not_done" if miss.get_active() else None
+            self.set_state(item, state)
             style()
 
         check.connect("toggled", toggled)
+        miss.connect("toggled", toggled)
         style()
+        row.add_suffix(self.make_note_button(row, item, subtitle))
         if removable:
             rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
                             tooltip_text="Remove")
@@ -687,6 +949,117 @@ class Window(Adw.ApplicationWindow):
         self.data["extras"].remove(item)
         save_day(self.day, self.data)
         self.render()
+
+    # -- notes --------------------------------------------------------------
+    def current_item(self, item):
+        """Calendar refreshes replace event dicts: find this event's live copy."""
+        if "key" in item:
+            for ev in self.data["events"]:
+                if ev["key"] == item["key"]:
+                    return ev
+            return None
+        return item if item in self.data["extras"] else None
+
+    def make_note_button(self, row, item, subtitle):
+        btn = Gtk.MenuButton(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER)
+        btn.add_css_class("flat")
+        buf = Gtk.TextBuffer(text=item.get("note", ""))
+        view = Gtk.TextView(buffer=buf, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            top_margin=8, bottom_margin=8, left_margin=8, right_margin=8)
+        sw = Gtk.ScrolledWindow(child=view, min_content_width=280, min_content_height=120,
+                                max_content_height=260, propagate_natural_height=True)
+        sw.add_css_class("card")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        head = Gtk.Label(label="Note · " + short(item["title"], 30), xalign=0)
+        head.add_css_class("heading")
+        box.append(head)
+        box.append(sw)
+        pop = Gtk.Popover(child=box)
+        btn.set_popover(pop)
+
+        def look():
+            has = bool(item.get("note", "").strip())
+            btn.set_tooltip_text("Edit note" if has else "Add a note")
+            btn.remove_css_class("icheck-has-note" if not has else "icheck-no-note")
+            btn.add_css_class("icheck-has-note" if has else "icheck-no-note")
+
+        def opened(*_):
+            buf.set_text(item.get("note", ""))
+            GLib.idle_add(lambda: (view.grab_focus(), False)[1])
+
+        def closed(*_):
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).rstrip()
+            if text == item.get("note", ""):
+                return
+            for it in {id(i): i for i in (item, self.current_item(item)) if i}.values():
+                if text:
+                    it["note"] = text
+                else:
+                    it.pop("note", None)
+            if self.current_item(item) is not None:
+                save_day(self.day, self.data)
+            row.set_subtitle(note_subtitle(subtitle, text))
+            look()
+
+        pop.connect("show", opened)
+        pop.connect("closed", closed)
+        look()
+        return btn
+
+    def make_note(self):
+        group = Adw.PreferencesGroup(title="Note",
+                                     description="Anything worth remembering about this day")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.add_css_class("card")
+        card.add_css_class("icheck-note")
+        self.note_buf = Gtk.TextBuffer()
+        view = Gtk.TextView(buffer=self.note_buf, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            accepts_tab=False, height_request=110)
+        view.add_css_class("icheck-note-text")
+        hint = Gtk.Label(label="Write a note…", xalign=0, yalign=0, can_target=False)
+        hint.add_css_class("icheck-note-hint")
+        overlay = Gtk.Overlay(child=view)
+        overlay.add_overlay(hint)
+        card.append(overlay)
+        group.add(card)
+        self.note_hint = hint
+        self._note_timer = 0
+        self._note_loading = False
+        self.note_buf.connect("changed", self.on_note_changed)
+        return group
+
+    def load_note(self):
+        self._note_loading = True
+        self.note_buf.set_text(self.data.get("note", ""))
+        self._note_loading = False
+        self.note_hint.set_visible(not self.data.get("note"))
+
+    def on_note_changed(self, buf):
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        self.note_hint.set_visible(not text)
+        if self._note_loading:
+            return
+        self.data["note"] = text
+        if self._note_timer:
+            GLib.source_remove(self._note_timer)
+        self._note_timer = GLib.timeout_add(700, self.on_note_timer)
+
+    def on_note_timer(self):
+        self._note_timer = 0
+        self.write_note()
+        return False
+
+    def flush_note(self):
+        """Write a pending day-note change to disk now (it is debounced while typing)."""
+        if self._note_timer:
+            GLib.source_remove(self._note_timer)
+            self._note_timer = 0
+            self.write_note()
+
+    def write_note(self):
+        self.data["note"] = self.data["note"].rstrip()
+        if self.data["note"] or os.path.exists(day_file(self.day)):
+            save_day(self.day, self.data)
 
     def make_summary(self):
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -725,7 +1098,7 @@ class Window(Adw.ApplicationWindow):
         frac = n / len(items) if items else 0
         self.progress.set_fraction(frac)
         self.count_label.set_label(str(n))
-        self.total_label.set_label("of %d done" % len(items))
+        self.total_label.set_label(count_text(items).split(" ", 1)[1])
         left = len(items) - n
         self.pct_label.set_label("%d%%" % round(frac * 100) if left else "All done 🎉")
         if items and not left:
@@ -750,9 +1123,8 @@ class Window(Adw.ApplicationWindow):
         for day in days:
             d = load_day(day)
             items = d["events"] + d["extras"]
-            n = sum(1 for i in items if i.get("done"))
             row = Adw.ActionRow(title=day.strftime("%a, %b %-d %Y"),
-                                subtitle="%d of %d done" % (n, len(items)), activatable=True)
+                                subtitle=count_text(items), activatable=True)
             export_b = Gtk.Button(icon_name="document-save-symbolic", valign=Gtk.Align.CENTER,
                                   tooltip_text="Export this day as a text file")
             export_b.add_css_class("flat")
@@ -789,6 +1161,187 @@ class Window(Adw.ApplicationWindow):
 
         fd.save(parent, None, done)
 
+    # -- reminders ----------------------------------------------------------
+    def show_reminders(self, *_):
+        if self._rem_dlg is not None:
+            self._rem_dlg.present()
+            return
+        app = self.get_application()
+        dlg = Adw.Window(transient_for=self, modal=True, title="Reminders",
+                         default_width=420, default_height=560)
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        hb.add_css_class("icheck")
+        add_b = header_button("list-add-symbolic", "New reminder")
+        add_b.connect("clicked", lambda *_: self.edit_reminder(dlg, None))
+        hb.pack_start(add_b)
+        tv.add_top_bar(hb)
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        clamp = Adw.Clamp(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        holder = Adw.Bin()
+        clamp.set_child(holder)
+        scroller.set_child(clamp)
+        tv.set_content(scroller)
+        dlg.set_content(tv)
+        pending = [0]
+
+        def render():
+            pending[0] = 0
+            group = Adw.PreferencesGroup(
+                description="Get a notification every so often. Switch a reminder "
+                            "off when you don't need it; it stays in the list.")
+            if not app.reminders:
+                group.add(Adw.ActionRow(title="No reminders yet",
+                                        subtitle="Press + to add one"))
+            for r in app.reminders:
+                sub = GLib.markup_escape_text(reminder_schedule_text(r))
+                if r["message"]:
+                    sub = GLib.markup_escape_text(short(one_line(r["message"]), 60)) + "\n" + sub
+                row = Adw.ActionRow(title=GLib.markup_escape_text(r["name"]), subtitle=sub,
+                                    subtitle_lines=2, activatable=True)
+                sw = Gtk.Switch(active=r["enabled"], valign=Gtk.Align.CENTER,
+                                tooltip_text="Turn this reminder on or off")
+                sw.connect("notify::active",
+                           lambda s, _p, rid=r["id"]: app.set_reminder_enabled(rid, s.get_active()))
+                row.add_suffix(sw)
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                row.connect("activated", lambda _r, r=r: self.edit_reminder(dlg, r))
+                group.add(row)
+            holder.set_child(group)
+            return False
+
+        def changed():
+            # rebuild after the current signal (e.g. a switch flip) has finished
+            if not pending[0]:
+                pending[0] = GLib.idle_add(render)
+
+        def closing(*_):
+            app.reminder_hooks.remove(changed)
+            if pending[0]:
+                GLib.source_remove(pending[0])
+            self._rem_dlg = None
+            return False
+
+        app.reminder_hooks.append(changed)
+        dlg.connect("close-request", closing)
+        render()
+        self._rem_dlg = dlg
+        dlg.present()
+
+    @staticmethod
+    def time_row(title, value):
+        """A row with HH : MM spin buttons; returns (row, getter)."""
+        m = hm_minutes(value)
+        row = Adw.ActionRow(title=title)
+
+        def pad(spin):
+            spin.set_text("%02d" % spin.get_value_as_int())
+            return True
+
+        spins = []
+        box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        for hi, val in ((23, m // 60), (59, m % 60)):
+            sp = Gtk.SpinButton.new_with_range(0, hi, 1)
+            sp.set_wrap(True)
+            sp.set_numeric(True)
+            sp.set_value(val)
+            sp.set_valign(Gtk.Align.CENTER)
+            sp.connect("output", pad)
+            spins.append(sp)
+        box.append(spins[0])
+        box.append(Gtk.Label(label=":"))
+        box.append(spins[1])
+        row.add_suffix(box)
+        return row, lambda: "%02d:%02d" % (spins[0].get_value_as_int(), spins[1].get_value_as_int())
+
+    def edit_reminder(self, parent, r):
+        app = self.get_application()
+        new = r is None
+        cur = dict(REMINDER_DEFAULTS) if new else dict(r)
+        ed = Adw.Window(transient_for=parent, modal=True,
+                        title="New reminder" if new else "Edit reminder",
+                        default_width=420, default_height=640)
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        hb.add_css_class("icheck")
+        cancel_b = Gtk.Button(label="Cancel")
+        cancel_b.connect("clicked", lambda *_: ed.close())
+        save_b = Gtk.Button(label="Add" if new else "Save")
+        save_b.add_css_class("suggested-action")
+        hb.pack_start(cancel_b)
+        hb.pack_end(save_b)
+        tv.add_top_bar(hb)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        about = Adw.PreferencesGroup()
+        name = Adw.EntryRow(title="Name", text=cur["name"])
+        msg = Adw.EntryRow(title="What it's about (notification text)", text=cur["message"])
+        about.add(name)
+        about.add(msg)
+        box.append(about)
+
+        repeat = Adw.PreferencesGroup(title="Repeat")
+        every = Adw.SpinRow.new_with_range(1, 999, 1)
+        every.set_title("Every")
+        every.set_value(max(1, int(cur["every"])))
+        unit = Adw.ComboRow(title="Unit", model=Gtk.StringList.new(["Minutes", "Hours"]))
+        unit.set_selected(1 if cur["unit"] == "hour" else 0)
+        repeat.add(every)
+        repeat.add(unit)
+        box.append(repeat)
+
+        hours = Adw.PreferencesGroup(title="Active hours",
+                                     description="Outside these hours the reminder stays quiet")
+        limit = Adw.SwitchRow(title="Only during set hours", active=cur["window"])
+        from_row, get_from = self.time_row("From", cur["from"])
+        to_row, get_to = self.time_row("Until", cur["to"])
+        for row in (from_row, to_row):
+            limit.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        hours.add(limit)
+        hours.add(from_row)
+        hours.add(to_row)
+        box.append(hours)
+
+        if not new:
+            del_b = Gtk.Button(label="Delete reminder", halign=Gtk.Align.CENTER)
+            del_b.add_css_class("destructive-action")
+            del_b.add_css_class("pill")
+
+            def delete(*_):
+                app.delete_reminder(cur["id"])
+                ed.close()
+
+            del_b.connect("clicked", delete)
+            box.append(del_b)
+
+        def name_changed(*_):
+            save_b.set_sensitive(bool(name.get_text().strip()))
+
+        def save(*_):
+            if not name.get_text().strip():
+                return
+            cur.update(name=name.get_text().strip(), message=msg.get_text().strip(),
+                       every=int(every.get_value()),
+                       unit="hour" if unit.get_selected() == 1 else "min",
+                       window=limit.get_active(), **{"from": get_from(), "to": get_to()})
+            app.save_reminder(cur)
+            ed.close()
+
+        name.connect("changed", name_changed)
+        name.connect("entry-activated", save)
+        save_b.connect("clicked", save)
+        name_changed()
+
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        clamp = Adw.Clamp(margin_top=12, margin_bottom=24, margin_start=12, margin_end=12)
+        clamp.set_child(box)
+        scroller.set_child(clamp)
+        tv.set_content(scroller)
+        ed.set_content(tv)
+        ed.present()
+        if new:
+            name.grab_focus()
+
 
 class App(Adw.Application):
     def __init__(self):
@@ -799,11 +1352,19 @@ class App(Adw.Application):
         self.settings = load_settings()
         self.today = dt.date.today()
         self.today_data = load_day(self.today)
+        self.reminders = load_reminders()
+        self.reminder_hooks = []  # called when the reminders change (open dialogs)
         SAVE_HOOKS.append(self.on_saved)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
         self.hold()  # keep running (and the top-bar icon) with the window closed
+        open_a = Gio.SimpleAction.new("open", None)
+        open_a.connect("activate", lambda *_: self.show_window())
+        self.add_action(open_a)
+        off_a = Gio.SimpleAction.new("reminder-off", GLib.VariantType.new("i"))
+        off_a.connect("activate", lambda _a, p: self.set_reminder_enabled(p.get_int32(), False))
+        self.add_action(off_a)
         self.theme = ThemeFollower()
         try:
             self.tray = TrayIcon(self)
@@ -829,6 +1390,7 @@ class App(Adw.Application):
             text = countdown_text(self.today_data, time.time()) if self.settings["countdown"] else ""
             self.tray.set_label(text)
             self.tray.set_next(next_plan_text(self.today_data, time.time()))
+        self.check_reminders()
         return True
 
     def toggle_countdown(self):
@@ -837,6 +1399,84 @@ class App(Adw.Application):
         if self.tray:
             self.tray.menu_changed()
         self.update_label()
+
+    # -- reminders ----------------------------------------------------------
+    def reminders_changed(self):
+        save_reminders(self.reminders)
+        if self.tray:
+            self.tray.menu_changed()
+        for hook in list(self.reminder_hooks):
+            hook()
+
+    def find_reminder(self, rid):
+        return next((r for r in self.reminders if r["id"] == rid), None)
+
+    def check_reminders(self):
+        now = time.time()
+        changed = False
+        for r in self.reminders:
+            if not r["enabled"]:
+                continue
+            if r["next"] and now < r["next"]:
+                continue
+            if r["next"]:
+                late = now - r["next"]
+                if late < MISSED_GRACE:
+                    self.notify_reminder(r)
+                # keep a steady rhythm, unless it was missed (asleep/off)
+                r["next"] = next_due(r, r["next"] if late < MISSED_GRACE else now)
+                if r["next"] <= now:
+                    r["next"] = next_due(r, now)
+            else:
+                r["next"] = next_due(r, now)
+            changed = True
+        if changed:
+            self.reminders_changed()
+
+    def notify_reminder(self, r):
+        n = Gio.Notification.new(r["name"] or "Reminder")
+        if r["message"]:
+            n.set_body(r["message"])
+        n.set_icon(Gio.ThemedIcon.new(APP_ID))
+        n.set_default_action("app.open")
+        n.add_button_with_target("Turn off", "app.reminder-off", GLib.Variant("i", r["id"]))
+        self.send_notification("reminder-%d" % r["id"], n)
+
+    def set_reminder_enabled(self, rid, on):
+        r = self.find_reminder(rid)
+        if r is None or r["enabled"] == on:
+            return
+        r["enabled"] = on
+        r["next"] = next_due(r, time.time()) if on else 0
+        self.reminders_changed()
+
+    def toggle_reminder(self, rid):
+        r = self.find_reminder(rid)
+        if r is not None:
+            self.set_reminder_enabled(rid, not r["enabled"])
+
+    def save_reminder(self, data):
+        """Add a new reminder or replace an edited one; restarts its timer."""
+        r = dict(data)
+        r["next"] = next_due(r, time.time()) if r["enabled"] else 0
+        old = self.find_reminder(r.get("id"))
+        if old is None:
+            r["id"] = max((x["id"] for x in self.reminders), default=0) + 1
+            self.reminders.append(r)
+        else:
+            self.reminders[self.reminders.index(old)] = r
+        self.reminders_changed()
+
+    def delete_reminder(self, rid):
+        r = self.find_reminder(rid)
+        if r is not None:
+            self.reminders.remove(r)
+            self.withdraw_notification("reminder-%d" % rid)
+            self.reminders_changed()
+
+    def show_reminders(self):
+        self.show_window()
+        self.win.show_reminders()
 
     def refresh_today(self):
         """Keep today's plan fresh even when the window was never opened."""
@@ -852,6 +1492,11 @@ class App(Adw.Application):
 
         fetch_events(day, done)
         return True
+
+    def do_shutdown(self):
+        if self.win is not None:
+            self.win.flush_note()
+        Adw.Application.do_shutdown(self)
 
     def do_activate(self):
         if self.start_hidden:
